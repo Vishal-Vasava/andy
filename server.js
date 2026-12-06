@@ -9,8 +9,9 @@ const path  = require('path');
 const os    = require('os');
 const { exec } = require('child_process');
 
-const PORT = process.env.PORT || 3000;
-const DIR  = __dirname;
+const PORT      = process.env.PORT || 3000;
+const DIR       = __dirname;
+const DATA_FILE = path.join(DIR, 'andy-data.json');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -24,8 +25,43 @@ const MIME = {
 };
 
 const server = http.createServer((req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+
   let urlPath = req.url.split('?')[0];
+
+  // ── Disk storage API ────────────────────────────────────────────────────────
+  if (urlPath === '/api/storage') {
+    if (req.method === 'GET') {
+      fs.readFile(DATA_FILE, 'utf8', (err, content) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(err ? '{}' : content);
+      });
+      return;
+    }
+    if (req.method === 'POST') {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        try {
+          JSON.parse(body); // validate before writing
+          fs.writeFile(DATA_FILE, body, 'utf8', err => {
+            if (err) { res.writeHead(500); res.end('Write failed'); }
+            else     { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{"ok":true}'); }
+          });
+        } catch {
+          res.writeHead(400); res.end('Invalid JSON');
+        }
+      });
+      return;
+    }
+  }
+
   if (urlPath === '/') urlPath = '/index.html';
+
+  // Block direct access to the data file
+  if (urlPath === '/andy-data.json') {
+    res.writeHead(403); res.end('Forbidden'); return;
+  }
 
   const filePath = path.join(DIR, urlPath);
 

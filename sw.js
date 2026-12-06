@@ -1,9 +1,10 @@
-const CACHE = 'andy-v9';
+const CACHE = 'andy-v15';
 const LOCAL_ASSETS = [
   '/',
   '/index.html',
   '/dataService.js',
   '/chatService.js',
+  '/gmailService.js',
   '/manifest.json',
   '/andy1.png',
   '/andy1-192.png',

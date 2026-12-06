@@ -14,3 +14,9 @@ Thumbs.db
 # SenseiAI model binaries (large files — download via SenseiAI/download.bat)
 SenseiAI/bin/
 SenseiAI/models/
+
+# Local user data (on-disk storage — do not commit)
+andy-data.json
+
+# Personal data backups (exported from Settings → Data)
+andy-backup-*.json

@@ -17,8 +17,20 @@
   <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script>
+    // Force the classic JSX runtime (React.createElement) instead of Babel's
+    // default "automatic" runtime, which emits `import ... from "react/jsx-runtime"`.
+    // That import breaks here because React is loaded as a plain global script,
+    // not an ES module — and since it throws before our app script ever runs,
+    // it fails silently (blank page, no error overlay).
+    Babel.registerPreset('andy-react', {
+      presets: [[Babel.availablePresets.react, { runtime: 'classic' }]],
+    });
+  </script>
   <script src="dataService.js"></script>
   <script src="chatService.js"></script>
+  <script src="gmailService.js"></script>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
   <style>
     html, body, #root { height: 100%; margin: 0; }
     .chat-messages::-webkit-scrollbar { width: 4px; }
@@ -42,7 +54,7 @@
 <body>
   <div id="root"></div>
 
-  <script type="text/babel">
+  <script type="text/babel" data-presets="andy-react">
     // Show errors visibly — overlay on top of React DOM instead of replacing it.
     // NEVER use root.innerHTML here: that nukes React's DOM nodes while React is
     // still in its commit phase, causing removeChildFromContainer to crash.
@@ -59,17 +71,75 @@
 
     // ─── Storage ─────────────────────────────────────────────────────────────────
     window.storage = {
+      diskSync: true,   // false when server unreachable
+      diskStatus: 'idle', // 'idle' | 'saving' | 'saved' | 'offline'
+      _timer: null,
+
       get(key) { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } },
-      set(key, val) { localStorage.setItem(key, JSON.stringify(val)); },
-      delete(key) { localStorage.removeItem(key); },
-      clear() { localStorage.clear(); },
+
+      set(key, val) {
+        localStorage.setItem(key, JSON.stringify(val));
+        this._scheduleSave();
+      },
+
+      delete(key) {
+        localStorage.removeItem(key);
+        this._scheduleSave();
+      },
+
+      clear() {
+        localStorage.clear();
+        this._scheduleSave();
+      },
+
       keys() { return Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)); },
+
       getAll(prefix) {
         const result = {};
         this.keys().forEach(k => {
           if (k === prefix || k.startsWith(prefix + ':')) result[k] = this.get(k);
         });
         return result;
+      },
+
+      _scheduleSave() {
+        clearTimeout(this._timer);
+        this.diskStatus = 'saving';
+        this._timer = setTimeout(() => this._saveNow(), 1000);
+      },
+
+      _saveNow() {
+        const data = {};
+        this.keys().forEach(k => { data[k] = this.get(k); });
+        fetch('/api/storage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data),
+        })
+          .then(r => {
+            this.diskStatus = r.ok ? 'saved' : 'offline';
+            this.diskSync   = r.ok;
+          })
+          .catch(() => {
+            this.diskStatus = 'offline';
+            this.diskSync   = false;
+          });
+      },
+
+      async loadFromDisk() {
+        if (localStorage.length > 5) return; // localStorage already has data — skip restore
+        try {
+          const res  = await fetch('/api/storage');
+          if (!res.ok) return;
+          const data = await res.json();
+          const keys = Object.keys(data);
+          if (keys.length === 0) return;
+          keys.forEach(k => localStorage.setItem(k, JSON.stringify(data[k])));
+          this.diskStatus = 'saved';
+          console.log(`[SenseiAI] Restored ${keys.length} keys from disk`);
+        } catch {
+          this.diskStatus = 'offline';
+        }
       },
     };
 
@@ -524,16 +594,16 @@ Be precise and actionable.`;
     // ─── Nav config ───────────────────────────────────────────────────────────────
     const NAV = [
       { id: 'dashboard',   label: 'Dashboard',   icon: '🏠' },
-      { id: 'tasks',       label: 'Tasks',        icon: '✅' },
+      { id: 'tasks',       label: 'Tasks & Lists',  icon: '✅' },
       { id: 'deadlines',   label: 'Deadlines',    icon: '📅' },
       { id: 'family',      label: 'Family',       icon: '👨‍👩‍👧' },
       { id: 'habits',      label: 'Habits',       icon: '🔄' },
       { id: 'medications', label: 'Medications',  icon: '💊' },
-      { id: 'checklists',  label: 'Checklists',   icon: '📋' },
       { id: 'goals',       label: 'Goals',        icon: '🎯' },
       { id: 'triggers',    label: 'Triggers',     icon: '⚡' },
       { id: 'journal',     label: 'Journal',      icon: '📓' },
       { id: 'mind',        label: 'Mind',         icon: '🧠' },
+      { id: 'mail',        label: 'Mail',         icon: '📧' },
       { id: 'sensei',      label: 'Sensei',       icon: <img src="Sensei.png" alt="" style={{width:18,height:18,borderRadius:'50%',objectFit:'cover',display:'inline-block'}} /> },
       { id: 'vision',      label: 'Vision',       icon: '🌟' },
       { id: 'plan',        label: 'Plan',         icon: '🗺️' },
@@ -633,13 +703,60 @@ Be precise and actionable.`;
       return <span className={`inline-block w-2 h-2 rounded-full shrink-0 ${c[priority] || 'bg-gray-300'}`} />;
     }
 
+    // ─── Disk sync badge ──────────────────────────────────────────────────────────
+    function DiskSyncBadge() {
+      const [status, setStatus] = React.useState(window.storage.diskStatus);
+      React.useEffect(() => {
+        const t = setInterval(() => setStatus(window.storage.diskStatus), 2000);
+        return () => clearInterval(t);
+      }, []);
+      const cfg = {
+        saved:   { dot: 'bg-emerald-400', label: '💾 Saved to disk' },
+        saving:  { dot: 'bg-amber-400',   label: '⏳ Saving…' },
+        offline: { dot: 'bg-red-400',     label: '⚠ Disk offline' },
+        idle:    { dot: 'bg-indigo-600',  label: '💾 Disk sync ready' },
+      };
+      const c = cfg[status] || cfg.idle;
+      return (
+        <div className="flex items-center gap-1.5">
+          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${c.dot}`} />
+          <span>{c.label}</span>
+        </div>
+      );
+    }
+
+    // ─── Animated dual avatar ────────────────────────────────────────────────────
+    function SenseiAvatar() {
+      const [showSensei, setShowSensei] = React.useState(true);
+      React.useEffect(() => {
+        const t = setInterval(() => setShowSensei(v => !v), 2500);
+        return () => clearInterval(t);
+      }, []);
+      const imgStyle = (visible) => ({
+        position: 'absolute', top: 0, left: 0,
+        width: 40, height: 40,
+        borderRadius: '50%', objectFit: 'cover',
+        boxShadow: '0 0 0 2px #4338ca',
+        opacity: visible ? 1 : 0,
+        transition: 'opacity 0.8s ease-in-out',
+      });
+      return (
+        <div style={{ position: 'relative', width: 40, height: 40, flexShrink: 0 }}>
+          <img src="Sensei.png" alt="Sensei" style={imgStyle(showSensei)} />
+          <img src={getAssistantIcon()} alt={getAssistantName()}
+            onError={e => { e.target.src = 'andy2.png'; }}
+            style={imgStyle(!showSensei)} />
+        </div>
+      );
+    }
+
     // ─── Sidebar ─────────────────────────────────────────────────────────────────
-    function Sidebar({ section, onNav, open, onPersona }) {
+    function Sidebar({ section, onNav, open, onPersona, tick }) {
       const members = DS.family.list();
       return (
         <aside className={`${open ? 'w-52' : 'w-0 overflow-hidden'} transition-all duration-200 bg-indigo-950 flex flex-col shrink-0 select-none`}>
           <div className="px-5 py-4 border-b border-indigo-800 flex items-center gap-3">
-            <img src={getAssistantIcon()} alt="Assistant" className="w-10 h-10 rounded-full object-cover shrink-0 ring-2 ring-indigo-700" onError={e => { e.target.src='andy2.png'; }} />
+            <SenseiAvatar />
             <div>
               <div className="text-xl font-bold text-white tracking-tight">SenseiAI</div>
               <div className="text-indigo-400 text-[11px] mt-0.5">Personal Life Assistant Coach</div>
@@ -676,8 +793,9 @@ Be precise and actionable.`;
               </button>
             ))}
           </nav>
-          <div className="px-4 py-3 border-t border-indigo-800 text-indigo-500 text-[10px]">
-            Powered by Claude Sonnet 4
+          <div className="px-4 py-3 border-t border-indigo-800 text-indigo-500 text-[10px] space-y-1">
+            <div>Powered by Claude Sonnet 4</div>
+            <DiskSyncBadge />
           </div>
         </aside>
       );
@@ -3066,6 +3184,32 @@ Be precise and actionable.`;
       );
     }
 
+    // ─── Tasks + Checklists (combined) ───────────────────────────────────────────
+    function TasksAndChecklistsView({ tick, onRefresh, startTab = 'tasks' }) {
+      const [tab, setTab] = useState(startTab);
+      return (
+        <div className="flex flex-col h-full">
+          <div className="flex gap-0 px-5 pt-4 border-b border-gray-200 shrink-0">
+            {[['tasks','✅ Tasks'],['checklists','📋 Checklists']].map(([id, label]) => (
+              <button key={id} onClick={() => setTab(id)}
+                className={`px-5 py-2.5 text-sm font-medium border-b-2 -mb-px transition-colors ${
+                  tab === id
+                    ? 'border-indigo-600 text-indigo-600'
+                    : 'border-transparent text-gray-500 hover:text-gray-700'
+                }`}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="flex-1 overflow-y-auto">
+            {tab === 'tasks'
+              ? <TasksView tick={tick} onRefresh={onRefresh} />
+              : <ChecklistsView tick={tick} onRefresh={onRefresh} />}
+          </div>
+        </div>
+      );
+    }
+
     // ─── Journal ──────────────────────────────────────────────────────────────────
     function JournalView({ tick }) {
       const todayStr = DS.todayISO();
@@ -3226,8 +3370,138 @@ Be precise and actionable.`;
       );
     }
 
+    // ─── Mail ─────────────────────────────────────────────────────────────────────
+    function fmtEmailDate(dateStr) {
+      if (!dateStr) return '';
+      const d = new Date(dateStr);
+      if (isNaN(d)) return '';
+      const sameDay = d.toDateString() === new Date().toDateString();
+      return sameDay
+        ? d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+        : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    }
+
+    function parseFromName(from) {
+      const m = (from || '').match(/^"?([^"<]*)"?\s*<?([^<>]*)>?$/);
+      const name = m && m[1].trim();
+      return name || from || '(unknown sender)';
+    }
+
+    function MailView() {
+      const [connected, setConnected]         = useState(() => window.GMAIL?.isConnected() || false);
+      const [loading, setLoading]             = useState(false);
+      const [error, setError]                 = useState(null);
+      const [messages, setMessages]           = useState([]);
+      const [selectedId, setSelectedId]       = useState(null);
+      const [detail, setDetail]               = useState(null);
+      const [detailLoading, setDetailLoading] = useState(false);
+
+      const hasClientId = !!(window.GMAIL && window.GMAIL.getClientId());
+
+      const load = async () => {
+        setLoading(true); setError(null);
+        try {
+          const msgs = await window.GMAIL.listMessages(20);
+          setMessages(msgs);
+          setConnected(true);
+        } catch (err) {
+          setError(err.message);
+          setConnected(window.GMAIL?.isConnected() || false);
+        }
+        setLoading(false);
+      };
+
+      const openMessage = async msg => {
+        setSelectedId(msg.id); setDetail(null); setDetailLoading(true); setError(null);
+        try {
+          const full = await window.GMAIL.getMessage(msg.id);
+          setDetail(full);
+        } catch (err) {
+          setError(err.message);
+        }
+        setDetailLoading(false);
+      };
+
+      const disconnect = () => {
+        window.GMAIL.disconnect();
+        setConnected(false); setMessages([]); setSelectedId(null); setDetail(null);
+      };
+
+      return (
+        <div className="flex flex-col h-full">
+          <div className="px-6 pt-6 pb-4 border-b border-gray-100 flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-xl font-bold text-gray-900">Mail</h2>
+              <p className="text-xs text-gray-400 mt-0.5">Recent Gmail messages · read-only</p>
+            </div>
+            <div className="flex gap-2 flex-shrink-0">
+              {connected && (
+                <button onClick={load} disabled={loading}
+                  className="px-3 py-2 rounded-xl text-sm font-medium bg-gray-100 text-gray-600 hover:bg-gray-200 transition-colors disabled:opacity-40">
+                  ↺ Refresh
+                </button>
+              )}
+              <button onClick={connected ? disconnect : load} disabled={loading || !hasClientId}
+                className={`px-4 py-2 rounded-xl text-sm font-medium transition-colors disabled:opacity-40 ${
+                  connected ? 'bg-red-50 text-red-600 hover:bg-red-100' : 'bg-indigo-600 text-white hover:bg-indigo-700'
+                }`}>
+                {loading ? '⏳ Connecting…' : connected ? 'Disconnect' : '📧 Connect Google'}
+              </button>
+            </div>
+          </div>
+
+          {!hasClientId && (
+            <div className="mx-6 mt-4 px-4 py-3 rounded-lg bg-amber-50 text-amber-700 text-sm">
+              Add a Google OAuth Client ID in ⚙️ Settings → Tools to connect Gmail.
+            </div>
+          )}
+
+          {error && (
+            <div className="mx-6 mt-4 px-4 py-3 rounded-lg bg-red-50 text-red-600 text-sm">{error}</div>
+          )}
+
+          {!connected && hasClientId && !loading && messages.length === 0 && (
+            <EmptyState icon="📧" text="Connect your Google account to read recent emails." />
+          )}
+
+          {connected && (
+            <div className="flex flex-1 overflow-hidden">
+              <div className="w-80 shrink-0 border-r border-gray-100 overflow-y-auto">
+                {messages.length === 0 && !loading && (
+                  <p className="text-xs text-gray-400 p-6 text-center">No messages found.</p>
+                )}
+                {messages.map(m => (
+                  <button key={m.id} onClick={() => openMessage(m)}
+                    className={`w-full text-left px-4 py-3 border-b border-gray-50 hover:bg-gray-50 transition-colors ${selectedId === m.id ? 'bg-indigo-50' : ''}`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={`text-sm truncate ${m.unread ? 'font-semibold text-gray-900' : 'text-gray-600'}`}>{parseFromName(m.from)}</span>
+                      <span className="text-[10px] text-gray-400 shrink-0">{fmtEmailDate(m.date)}</span>
+                    </div>
+                    <div className={`text-xs truncate mt-0.5 ${m.unread ? 'font-medium text-gray-800' : 'text-gray-500'}`}>{m.subject}</div>
+                    <div className="text-xs text-gray-400 truncate mt-0.5">{m.snippet}</div>
+                  </button>
+                ))}
+              </div>
+              <div className="flex-1 overflow-y-auto p-6">
+                {!selectedId && <EmptyState icon="✉️" text="Select a message to read it." />}
+                {selectedId && detailLoading && <p className="text-sm text-gray-400">Loading…</p>}
+                {selectedId && detail && (
+                  <div>
+                    <h3 className="text-lg font-semibold text-gray-900">{detail.subject}</h3>
+                    <p className="text-xs text-gray-500 mt-1">{detail.from}</p>
+                    <p className="text-xs text-gray-400">{detail.date}</p>
+                    <div className="mt-4 text-sm text-gray-700 whitespace-pre-wrap leading-6">{detail.body}</div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
     // ─── Settings ─────────────────────────────────────────────────────────────────
-    function SettingsView({ onRunAnalysis, insightsLoading, onOpenDigest }) {
+    function SettingsView({ onRunAnalysis, insightsLoading, onOpenDigest, onRefresh }) {
       const [tab, setTab]   = useState('profile');
       const [saved, setSaved] = useState(false);
 
@@ -3235,6 +3509,7 @@ Be precise and actionable.`;
       const [apiKey, setApiKey]           = useState(window.storage.get('settings:api_key') || '');
       const [endpointUrl, setEndpointUrl] = useState(window.storage.get('settings:endpoint_url') || '');
       const [modelName, setModelName]     = useState(window.storage.get('settings:model') || '');
+      const [googleClientId, setGoogleClientId] = useState(window.storage.get('settings:google_client_id') || '');
       const [name, setName]                   = useState(window.storage.get('settings:user_name')      || '');
       const [assistantName, setAssistantName] = useState(window.storage.get('settings:assistant_name') || 'Andy');
       const [assistantIcon, setAssistantIcon] = useState(window.storage.get('settings:assistant_icon') || '');
@@ -3266,17 +3541,20 @@ Be precise and actionable.`;
         DS.family.create({ name: famForm.name.trim(), relationship: famForm.relationship, role: 'dependent' });
         setMembers(DS.family.list());
         setFamForm({ name: '', relationship: 'partner' });
+        onRefresh && onRefresh();
       };
       const deleteMember = id => {
         if (!confirm('Remove this family member?')) return;
         DS.family.delete(id);
         setMembers(DS.family.list());
+        onRefresh && onRefresh();
       };
 
       const saveAll = () => {
         window.storage.set('settings:api_key',            apiKey.trim());
         window.storage.set('settings:endpoint_url',       endpointUrl.trim());
         window.storage.set('settings:model',              modelName.trim());
+        window.storage.set('settings:google_client_id',   googleClientId.trim());
         window.storage.set('settings:user_name',      name.trim());
         window.storage.set('settings:assistant_name', assistantName.trim() || 'Andy');
         if (assistantIcon) window.storage.set('settings:assistant_icon', assistantIcon);
@@ -3606,6 +3884,16 @@ Be precise and actionable.`;
                     <Btn onClick={onOpenDigest}>🌙 View</Btn>
                   </div>
                 </Card>
+                <Card className="p-4">
+                  <div className="font-medium text-gray-800 text-sm mb-1">📧 Gmail Connection</div>
+                  <p className="text-xs text-gray-400 mb-3">
+                    Lets the Mail tab read your Gmail (read-only). Requires a Google OAuth Client ID from
+                    the <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer" className="text-indigo-600 underline">Google Cloud Console</a> with
+                    the Gmail API enabled and this app's URL added as an authorized JavaScript origin.
+                  </p>
+                  <Input label="Google OAuth Client ID" placeholder="xxxxx.apps.googleusercontent.com"
+                    value={googleClientId} onChange={e => setGoogleClientId(e.target.value)} />
+                </Card>
               </div>
             )}
 
@@ -3921,6 +4209,155 @@ Now classify this thought:`,
       );
     }
 
+    // ─── Gemini image generation ─────────────────────────────────────────────────
+    async function generateImageWithGemini(prompt, apiKey) {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-001:predict?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            instances: [{ prompt }],
+            parameters: { sampleCount: 1 },
+          }),
+        }
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error?.message || `Gemini error ${res.status}`);
+      }
+      const data = await res.json();
+      const b64  = data.predictions?.[0]?.bytesBase64Encoded;
+      if (!b64) throw new Error('No image returned from Gemini');
+      return `data:image/png;base64,${b64}`;
+    }
+
+    function GeminiImageModal({ onAdd, onClose }) {
+      const [prompt,  setPrompt]  = React.useState('');
+      const [apiKey,  setApiKey]  = React.useState(() => window.storage.get('settings:gemini_api_key') || '');
+      const [preview, setPreview] = React.useState(null);
+      const [loading, setLoading] = React.useState(false);
+      const [error,   setError]   = React.useState('');
+
+      const generate = async () => {
+        if (!prompt.trim() || !apiKey.trim()) return;
+        setLoading(true); setError(''); setPreview(null);
+        try {
+          window.storage.set('settings:gemini_api_key', apiKey.trim());
+          const dataUrl = await generateImageWithGemini(prompt.trim(), apiKey.trim());
+          setPreview(dataUrl);
+        } catch (e) {
+          setError(e.message);
+        } finally {
+          setLoading(false);
+        }
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg p-6 space-y-4 relative">
+            <button onClick={onClose}
+              className="absolute top-4 right-4 text-gray-400 hover:text-gray-600 w-8 h-8 flex items-center justify-center rounded-full hover:bg-gray-100 text-xl">×</button>
+            <h2 className="text-lg font-bold text-gray-800">✨ Generate Image with Gemini</h2>
+
+            <div>
+              <label className="block text-xs font-medium text-gray-500 mb-1">Gemini API Key</label>
+              <input type="password" value={apiKey} onChange={e => setApiKey(e.target.value)}
+                placeholder="AIza…"
+                className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300" />
+              <p className="text-[10px] text-gray-400 mt-1">Saved locally. Get yours at aistudio.google.com</p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-gray-500 mb-1">Image prompt</label>
+              <textarea value={prompt} onChange={e => setPrompt(e.target.value)}
+                onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) generate(); }}
+                placeholder="A serene mountain lake at sunrise, cinematic, photorealistic…"
+                rows={3}
+                className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300 resize-none" />
+            </div>
+
+            {error && <p className="text-red-500 text-sm bg-red-50 rounded-xl px-3 py-2">{error}</p>}
+
+            {loading && (
+              <div className="flex flex-col items-center gap-3 py-6 text-gray-500">
+                <div className="w-8 h-8 border-4 border-indigo-200 border-t-indigo-600 rounded-full animate-spin" />
+                <span className="text-sm">Generating with Imagen 3…</span>
+              </div>
+            )}
+
+            {preview && !loading && (
+              <div className="space-y-3">
+                <img src={preview} alt="Generated" className="w-full rounded-xl border border-gray-200 shadow" />
+                <button onClick={() => { onAdd(preview, prompt); onClose(); }}
+                  className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-medium py-2.5 rounded-xl text-sm transition-colors">
+                  ➕ Add to Vision Board
+                </button>
+              </div>
+            )}
+
+            {!loading && !preview && (
+              <button onClick={generate} disabled={!prompt.trim() || !apiKey.trim()}
+                className="w-full bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-medium py-2.5 rounded-xl text-sm transition-colors">
+                Generate Image
+              </button>
+            )}
+
+            {preview && !loading && (
+              <button onClick={generate} disabled={!prompt.trim() || !apiKey.trim()}
+                className="w-full bg-slate-100 hover:bg-slate-200 text-gray-700 font-medium py-2 rounded-xl text-sm transition-colors">
+                🔄 Regenerate
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    // ─── Vision board photo storage ──────────────────────────────────────────────
+    // Base64 photos (especially AI-generated ones, 1-3MB each) blow past localStorage's
+    // ~5-10MB total quota fast. IndexedDB has a much larger quota, so photo bytes live
+    // there; localStorage only keeps lightweight item metadata (position, size, label).
+    const visionDB = {
+      _dbp: null,
+      open() {
+        if (this._dbp) return this._dbp;
+        this._dbp = new Promise((resolve, reject) => {
+          const req = indexedDB.open('andy-vision', 1);
+          req.onupgradeneeded = () => req.result.createObjectStore('photos');
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        return this._dbp;
+      },
+      async get(key) {
+        const db = await this.open();
+        return new Promise((resolve, reject) => {
+          const req = db.transaction('photos', 'readonly').objectStore('photos').get(key);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => reject(req.error);
+        });
+      },
+      async set(key, value) {
+        const db = await this.open();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction('photos', 'readwrite');
+          tx.objectStore('photos').put(value, key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      },
+      async delete(key) {
+        const db = await this.open();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction('photos', 'readwrite');
+          tx.objectStore('photos').delete(key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      },
+    };
+
     // ─── Vision Board ─────────────────────────────────────────────────────────────
     const TEXT_COLORS = [
       { bg: '#fef9c3', border: '#fde047', label: 'Yellow' },
@@ -3941,6 +4378,22 @@ Now classify this thought:`,
       const [fileOver, setFileOver]   = React.useState(false);
       const [editingId, setEditingId] = React.useState(null);
       const [selected, setSelected]   = React.useState(null);
+      const [aiModal, setAiModal]     = React.useState(false);
+
+      const addAiImage = (dataUrl, prompt) => {
+        const id = `img-${Date.now()}`;
+        visionDB.set(`${storageKey}:${id}`, dataUrl).catch(() => {});
+        setItems(prev => [...prev, {
+          id,
+          type: 'photo',
+          x: 80 + Math.random() * 200,
+          y: 80 + Math.random() * 200,
+          width: 260,
+          content: dataUrl,
+          label: prompt.slice(0, 60),
+          rotate: (Math.random() * 4 - 2).toFixed(1),
+        }]);
+      };
       const canvasRef      = React.useRef(null);
       // A detached input that is NEVER appended to any DOM node.
       // Browsers allow .click() on detached file inputs; the picker opens normally.
@@ -3971,16 +4424,32 @@ Now classify this thought:`,
         return () => clearTimeout(t);
       }, [editingId]);
 
+      // Hydrate photo bytes from IndexedDB on mount, migrating any legacy items that
+      // still have base64 content inlined directly from an older localStorage save.
       React.useEffect(() => {
-        // Base64 photos can be several MB each — localStorage limit is ~5 MB total.
-        // Try to save everything; if quota exceeded, save text cards only so they survive.
+        let cancelled = false;
+        (async () => {
+          const hydrated = await Promise.all(items.map(async item => {
+            if (item.type !== 'photo') return item;
+            if (item.content) {
+              visionDB.set(`${storageKey}:${item.id}`, item.content).catch(() => {});
+              return item;
+            }
+            const stored = await visionDB.get(`${storageKey}:${item.id}`);
+            return stored ? { ...item, content: stored } : item;
+          }));
+          if (!cancelled) setItems(hydrated);
+        })();
+        return () => { cancelled = true; };
+      }, []); // run once on mount
+
+      React.useEffect(() => {
+        // Photo bytes live in IndexedDB (see addAiImage/readFiles/deleteItem) — only
+        // persist lightweight metadata here so localStorage's small quota never fills up.
         try {
-          window.storage.set(storageKey, JSON.stringify(items));
-        } catch (_) {
-          try {
-            window.storage.set(storageKey, JSON.stringify(items.filter(i => i.type !== 'photo')));
-          } catch (_2) { /* even text-only is too large — skip */ }
-        }
+          const lightweight = items.map(i => i.type === 'photo' ? { ...i, content: undefined } : i);
+          window.storage.set(storageKey, JSON.stringify(lightweight));
+        } catch (_) { /* metadata-only now; should never realistically hit quota */ }
       }, [items, storageKey]);
 
       // ── Reposition drag ──────────────────────────────────────────────────────────
@@ -4023,13 +4492,16 @@ Now classify this thought:`,
           if (!file.type.startsWith('image/')) return;
           const reader = new FileReader();
           reader.onload = ev => {
+            const id = `img-${Date.now()}-${fi}`;
+            const dataUrl = ev.target.result;
+            visionDB.set(`${storageKey}:${id}`, dataUrl).catch(() => {});
             setItems(prev => [...prev, {
-              id: `img-${Date.now()}-${fi}`,
+              id,
               type: 'photo',
               x: Math.max(0, baseX + fi * 24),
               y: Math.max(0, baseY + fi * 24),
               width: 220,
-              content: ev.target.result,
+              content: dataUrl,
               label: '',
               rotate: (Math.random() * 6 - 3).toFixed(1),
             }]);
@@ -4070,6 +4542,8 @@ Now classify this thought:`,
       }
 
       function deleteItem(id) {
+        const item = items.find(i => i.id === id);
+        if (item && item.type === 'photo') visionDB.delete(`${storageKey}:${id}`).catch(() => {});
         setItems(prev => prev.filter(i => i.id !== id));
         setSelected(s  => s  === id ? null : s);
         setEditingId(e => e  === id ? null : e);
@@ -4097,6 +4571,7 @@ Now classify this thought:`,
       return (
         <div className="flex flex-col h-full bg-slate-900 overflow-hidden">
           {/* Toolbar */}
+          {aiModal && <GeminiImageModal onAdd={addAiImage} onClose={() => setAiModal(false)} />}
           <div className="flex items-center gap-2 px-4 py-2.5 bg-slate-800 border-b border-slate-700 shrink-0 flex-wrap">
             <span className="text-white font-semibold text-sm mr-1">Vision Board</span>
             <button onClick={addText}
@@ -4106,6 +4581,10 @@ Now classify this thought:`,
             <button onClick={() => detachedInput.current && detachedInput.current.click()}
               className="bg-slate-600 hover:bg-slate-500 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition-colors">
               + Photo
+            </button>
+            <button onClick={() => setAiModal(true)}
+              className="bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition-colors flex items-center gap-1">
+              ✨ AI Image
             </button>
             {sel && (
               <>
@@ -5879,21 +6358,22 @@ Available tools: get_habits | get_tasks | get_deadlines | get_mind_thoughts | ge
                                     onDismissInsight={i => dispatch({ type: 'DISMISS_INSIGHT', index: i })}
                                     onApplyInsight={(ins, i) => { sendMessage(`Help me apply this suggestion: ${ins.suggestion}`); dispatch({ type: 'DISMISS_INSIGHT', index: i }); }}
                                     onRunAnalysis={runAnalysisCallback} />;
-          case 'tasks':       return <TasksView   {...sectionProps} />;
+          case 'tasks':       return <TasksAndChecklistsView {...sectionProps} startTab="tasks" />;
+          case 'checklists':  return <TasksAndChecklistsView {...sectionProps} startTab="checklists" />;
           case 'deadlines':   return <DeadlinesView {...sectionProps} />;
           case 'family':      return <FamilyView  {...sectionProps} />;
           case 'habits':      return <HabitsView  {...sectionProps} />;
           case 'medications': return <MedicationsView {...sectionProps} />;
-          case 'checklists':  return <ChecklistsView {...sectionProps} />;
           case 'goals':       return <GoalsView      {...sectionProps} />;
           case 'triggers':    return <TriggersView   {...sectionProps}
                                        onTriggerFired={t => dispatch({ type:'ADD_TRIGGER_BANNER', payload: t })} />;
           case 'journal':     return <JournalView    {...sectionProps} />;
           case 'mind':        return <MindView       {...sectionProps} />;
+          case 'mail':        return <MailView       {...sectionProps} />;
           case 'sensei':      return <SenseiView />;
           case 'vision':      return <VisionBoardView />;
           case 'plan':        return <PlanView />;
-          case 'settings':    return <SettingsView onRunAnalysis={runAnalysisCallback} insightsLoading={state.insightsLoading} onOpenDigest={generateDigest} />;
+          case 'settings':    return <SettingsView onRunAnalysis={runAnalysisCallback} insightsLoading={state.insightsLoading} onOpenDigest={generateDigest} onRefresh={onRefresh} />;
           default:            return <Dashboard   {...sectionProps} />;
         }
       };
@@ -5930,7 +6410,7 @@ Available tools: get_habits | get_tasks | get_deadlines | get_mind_thoughts | ge
           <Toast toast={state.toast} onDismiss={() => dispatch({ type:'TOAST', payload:null })} />
 
           <div className="flex h-screen overflow-hidden bg-gray-50">
-            <Sidebar section={state.section} onNav={s => dispatch({ type:'NAV', payload:s })} open={state.sidebarOpen} onPersona={m => setActiveMember(m)} />
+            <Sidebar section={state.section} onNav={s => dispatch({ type:'NAV', payload:s })} open={state.sidebarOpen} onPersona={m => setActiveMember(m)} tick={state.tick} />
             <div className="flex flex-col flex-1 min-w-0 overflow-hidden">
               <Header
                 section={state.section}
@@ -6085,9 +6565,11 @@ Available tools: get_habits | get_tasks | get_deadlines | get_mind_thoughts | ge
       }
     }
 
-    ReactDOM.createRoot(document.getElementById('root')).render(
-      <ErrorBoundary><App /></ErrorBoundary>
-    );
+    window.storage.loadFromDisk().finally(() => {
+      ReactDOM.createRoot(document.getElementById('root')).render(
+        <ErrorBoundary><App /></ErrorBoundary>
+      );
+    });
   </script>
 </body>
 </html>
